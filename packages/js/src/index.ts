@@ -14,6 +14,8 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
+const MAX_SANDBOX_TIMEOUT_MS = 86_400_000;
+
 const toolSchema = z.object({
   code: z.string(),
 });
@@ -38,11 +40,17 @@ const deleteFileSchema = z.object({
   path: z.string(),
 });
 
+const sandboxTimeoutSchema = z.object({
+  timeoutMs: z.number().int().min(1).max(MAX_SANDBOX_TIMEOUT_MS),
+});
+
 class E2BServer {
   private server: Server;
   private sandbox: Sandbox | null = null;
+  private defaultSandboxTimeoutMs: number | undefined;
 
   constructor() {
+    this.defaultSandboxTimeoutMs = this.parseDefaultSandboxTimeoutMs();
     this.server = new Server(
       {
         name: "e2b-mcp-server",
@@ -66,6 +74,7 @@ class E2BServer {
     };
 
     process.on("SIGINT", async () => {
+      await this.releaseSandbox();
       await this.server.close();
       process.exit(0);
     });
@@ -104,6 +113,16 @@ class E2BServer {
           description: "Delete a file or directory from the current E2B sandbox session.",
           inputSchema: zodToJsonSchema(deleteFileSchema),
         },
+        {
+          name: "set_sandbox_timeout",
+          description: "Set the timeout for the current E2B sandbox session in milliseconds.",
+          inputSchema: zodToJsonSchema(sandboxTimeoutSchema),
+        },
+        {
+          name: "release_sandbox",
+          description: "Release the current E2B sandbox session.",
+          inputSchema: zodToJsonSchema(z.object({})),
+        },
       ],
     }));
 
@@ -128,6 +147,15 @@ class E2BServer {
     name: string,
     arguments_: unknown
   ): Promise<Record<string, unknown>> {
+    if (name === "release_sandbox") {
+      const sandboxId = this.sandbox?.sandboxId ?? null;
+      const released = await this.releaseSandbox();
+      return {
+        sandboxId,
+        released,
+      };
+    }
+
     const { sandbox, created } = await this.getOrCreateSandbox();
 
     switch (name) {
@@ -232,6 +260,22 @@ class E2BServer {
           deleted: true,
         };
       }
+      case "set_sandbox_timeout": {
+        const parsed = sandboxTimeoutSchema.safeParse(arguments_);
+        if (!parsed.success) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            "Invalid sandbox timeout arguments"
+          );
+        }
+
+        await sandbox.setTimeout(parsed.data.timeoutMs);
+        return {
+          sandboxId: sandbox.sandboxId,
+          created,
+          timeoutMs: parsed.data.timeoutMs,
+        };
+      }
       default:
         throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
     }
@@ -242,7 +286,12 @@ class E2BServer {
     created: boolean;
   }> {
     if (this.sandbox === null) {
-      this.sandbox = await Sandbox.create();
+      this.sandbox =
+        this.defaultSandboxTimeoutMs === undefined
+          ? await Sandbox.create()
+          : await Sandbox.create({
+              timeoutMs: this.defaultSandboxTimeoutMs,
+            });
       return {
         sandbox: this.sandbox,
         created: true,
@@ -253,6 +302,37 @@ class E2BServer {
       sandbox: this.sandbox,
       created: false,
     };
+  }
+
+  private parseDefaultSandboxTimeoutMs(): number | undefined {
+    const value = process.env.E2B_SANDBOX_TIMEOUT_MS;
+    if (value === undefined || value.trim() === "") {
+      return undefined;
+    }
+
+    const timeoutMs = Number(value);
+    if (
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < 1 ||
+      timeoutMs > MAX_SANDBOX_TIMEOUT_MS
+    ) {
+      throw new Error(
+        `Invalid E2B_SANDBOX_TIMEOUT_MS: ${value}. It must be an integer between 1 and ${MAX_SANDBOX_TIMEOUT_MS}.`
+      );
+    }
+
+    return timeoutMs;
+  }
+
+  private async releaseSandbox(): Promise<boolean> {
+    if (this.sandbox === null) {
+      return false;
+    }
+
+    const sandbox = this.sandbox;
+    this.sandbox = null;
+    await sandbox.kill();
+    return true;
   }
 
   async run(): Promise<void> {
