@@ -48,6 +48,10 @@ class DeleteFileSchema(BaseModel):
     path: str
 
 
+class SandboxTimeoutSchema(BaseModel):
+    timeoutMs: int
+
+
 app = Server("e2b-code-mcp-server")
 session_manager = SandboxSessionManager()
 
@@ -80,7 +84,12 @@ async def list_tools() -> list[Tool]:
             name="delete_file",
             description="Delete a file or directory from the current E2B sandbox session.",
             inputSchema=DeleteFileSchema.model_json_schema(),
-        )
+        ),
+        Tool(
+            name="set_sandbox_timeout",
+            description="Set the timeout for the current E2B sandbox session in milliseconds.",
+            inputSchema=SandboxTimeoutSchema.model_json_schema(),
+        ),
     ]
 
 
@@ -101,6 +110,9 @@ async def call_tool(name: str, arguments: Any) -> Sequence[TextContent | ImageCo
             result = session_manager.list_files(validated.path, validated.depth)
         elif name == "delete_file":
             result = session_manager.delete_file(DeleteFileSchema.model_validate(arguments).path)
+        elif name == "set_sandbox_timeout":
+            timeout_ms = SandboxTimeoutSchema.model_validate(arguments).timeoutMs
+            result = session_manager.set_sandbox_timeout(timeout_ms)
         else:
             raise ValueError(f"Unknown tool: {name}")
     except ValidationError as e:

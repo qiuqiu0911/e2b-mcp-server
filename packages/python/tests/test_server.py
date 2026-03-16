@@ -1,7 +1,9 @@
 import base64
+import os
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from e2b_mcp_server.session_manager import SandboxSessionManager
 
@@ -55,12 +57,16 @@ class FakeSandbox:
         self.sandbox_id = sandbox_id
         self._outputs = outputs
         self.run_code_calls: list[str] = []
+        self.set_timeout_calls: list[int] = []
         self.files = FakeFilesystem()
 
     def run_code(self, code: str) -> SimpleNamespace:
         self.run_code_calls.append(code)
         stdout, stderr = self._outputs.pop(0)
         return SimpleNamespace(logs=SimpleNamespace(stdout=stdout, stderr=stderr))
+
+    def set_timeout(self, timeout: int) -> None:
+        self.set_timeout_calls.append(timeout)
 
 
 class SandboxSessionManagerTest(unittest.TestCase):
@@ -89,6 +95,81 @@ class SandboxSessionManagerTest(unittest.TestCase):
             ["print('first')", "print('second')"],
             created_sandboxes[0].run_code_calls,
         )
+        self.assertEqual([], created_sandboxes[0].set_timeout_calls)
+
+    def test_auto_renews_sandbox_timeout_on_reuse(self) -> None:
+        sandbox = FakeSandbox(
+            sandbox_id="sbx-123",
+            outputs=[(["first"], []), (["second"], [])],
+        )
+        manager = SandboxSessionManager(
+            sandbox_factory=lambda: sandbox,
+            default_timeout_ms=600_000,
+            auto_renew=True,
+        )
+
+        first_result = manager.run_code("print('first')")
+        second_result = manager.run_code("print('second')")
+
+        self.assertTrue(first_result["created"])
+        self.assertFalse(second_result["created"])
+        self.assertEqual([600_000, 600_000], sandbox.set_timeout_calls)
+
+    def test_set_sandbox_timeout_updates_follow_up_renewal_timeout(self) -> None:
+        sandbox = FakeSandbox(
+            sandbox_id="sbx-123",
+            outputs=[(["done"], [])],
+        )
+        manager = SandboxSessionManager(
+            sandbox_factory=lambda: sandbox,
+            default_timeout_ms=600_000,
+            auto_renew=True,
+        )
+
+        timeout_result = manager.set_sandbox_timeout(300_000)
+        run_result = manager.run_code("print('done')")
+
+        self.assertTrue(timeout_result["created"])
+        self.assertFalse(run_result["created"])
+        self.assertEqual(300_000, timeout_result["timeoutMs"])
+        self.assertEqual([600_000, 300_000, 300_000], sandbox.set_timeout_calls)
+
+    def test_disables_auto_renew_when_configured(self) -> None:
+        sandbox = FakeSandbox(
+            sandbox_id="sbx-123",
+            outputs=[(["first"], []), (["second"], [])],
+        )
+        manager = SandboxSessionManager(
+            sandbox_factory=lambda: sandbox,
+            default_timeout_ms=600_000,
+            auto_renew=False,
+        )
+
+        manager.run_code("print('first')")
+        manager.run_code("print('second')")
+
+        self.assertEqual([600_000], sandbox.set_timeout_calls)
+
+    def test_reads_timeout_settings_from_environment(self) -> None:
+        sandbox = FakeSandbox(
+            sandbox_id="sbx-123",
+            outputs=[(["first"], []), (["second"], [])],
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "E2B_SANDBOX_TIMEOUT_MS": "600000",
+                "E2B_SANDBOX_AUTO_RENEW": "false",
+            },
+            clear=False,
+        ):
+            manager = SandboxSessionManager(sandbox_factory=lambda: sandbox)
+
+        manager.run_code("print('first')")
+        manager.run_code("print('second')")
+
+        self.assertEqual([600_000], sandbox.set_timeout_calls)
 
     def test_write_file_supports_text_and_base64(self) -> None:
         sandbox = FakeSandbox(sandbox_id="sbx-123", outputs=[])
