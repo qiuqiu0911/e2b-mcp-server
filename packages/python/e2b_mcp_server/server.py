@@ -23,9 +23,29 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("e2b-mcp-server")
 
-# Tool schema
+
 class ToolSchema(BaseModel):
     code: str
+
+
+class ReadFileSchema(BaseModel):
+    path: str
+    encoding: str = "text"
+
+
+class WriteFileSchema(BaseModel):
+    path: str
+    content: str
+    encoding: str = "text"
+
+
+class ListFilesSchema(BaseModel):
+    path: str
+    depth: int = 1
+
+
+class DeleteFileSchema(BaseModel):
+    path: str
 
 
 app = Server("e2b-code-mcp-server")
@@ -40,6 +60,26 @@ async def list_tools() -> list[Tool]:
             name="run_code",
             description="Run python code in a secure sandbox by E2B. Using the Jupyter Notebook syntax.",
             inputSchema=ToolSchema.model_json_schema(),
+        ),
+        Tool(
+            name="read_file",
+            description="Read a file from the current E2B sandbox session.",
+            inputSchema=ReadFileSchema.model_json_schema(),
+        ),
+        Tool(
+            name="write_file",
+            description="Write a file to the current E2B sandbox session.",
+            inputSchema=WriteFileSchema.model_json_schema(),
+        ),
+        Tool(
+            name="list_files",
+            description="List files in the current E2B sandbox session.",
+            inputSchema=ListFilesSchema.model_json_schema(),
+        ),
+        Tool(
+            name="delete_file",
+            description="Delete a file or directory from the current E2B sandbox session.",
+            inputSchema=DeleteFileSchema.model_json_schema(),
         )
     ]
 
@@ -47,15 +87,24 @@ async def list_tools() -> list[Tool]:
 @app.call_tool()
 async def call_tool(name: str, arguments: Any) -> Sequence[TextContent | ImageContent | EmbeddedResource]:
     """Handle tool calls."""
-    if name != "run_code":
-        raise ValueError(f"Unknown tool: {name}")
-
     try:
-        arguments = ToolSchema.model_validate(arguments)
+        if name == "run_code":
+            result = session_manager.run_code(ToolSchema.model_validate(arguments).code)
+        elif name == "read_file":
+            validated = ReadFileSchema.model_validate(arguments)
+            result = session_manager.read_file(validated.path, validated.encoding)
+        elif name == "write_file":
+            validated = WriteFileSchema.model_validate(arguments)
+            result = session_manager.write_file(validated.path, validated.content, validated.encoding)
+        elif name == "list_files":
+            validated = ListFilesSchema.model_validate(arguments)
+            result = session_manager.list_files(validated.path, validated.depth)
+        elif name == "delete_file":
+            result = session_manager.delete_file(DeleteFileSchema.model_validate(arguments).path)
+        else:
+            raise ValueError(f"Unknown tool: {name}")
     except ValidationError as e:
-        raise ValueError(f"Invalid code arguments: {e}") from e
-
-    result = session_manager.run_code(arguments.code)
+        raise ValueError(f"Invalid tool arguments: {e}") from e
 
     return [
         TextContent(

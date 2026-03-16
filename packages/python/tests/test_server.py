@@ -1,7 +1,53 @@
+import base64
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 
 from e2b_mcp_server.session_manager import SandboxSessionManager
+
+
+class FakeFileInfo:
+    def __init__(self, name: str, path: str, type_: str = "file") -> None:
+        self.name = name
+        self.path = path
+        self.type = SimpleNamespace(value=type_)
+
+
+class FakeEntryInfo(FakeFileInfo):
+    def __init__(self, name: str, path: str, type_: str = "file") -> None:
+        super().__init__(name, path, type_)
+        self.size = 7
+        self.mode = 0o644
+        self.permissions = "rw-r--r--"
+        self.owner = "user"
+        self.group = "group"
+        self.modified_time = datetime(2026, 3, 16, 12, 0, 0)
+        self.symlink_target = None
+
+
+class FakeFilesystem:
+    def __init__(self) -> None:
+        self.write_calls: list[tuple[str, object]] = []
+        self.read_calls: list[tuple[str, str]] = []
+        self.list_calls: list[tuple[str, int]] = []
+        self.remove_calls: list[str] = []
+
+    def write(self, path: str, data: object) -> FakeFileInfo:
+        self.write_calls.append((path, data))
+        return FakeFileInfo(name=path.rsplit("/", 1)[-1], path=path)
+
+    def read(self, path: str, format: str = "text") -> object:
+        self.read_calls.append((path, format))
+        if format == "bytes":
+            return b"\x00\x01test"
+        return "hello sandbox"
+
+    def list(self, path: str, depth: int = 1) -> list[FakeEntryInfo]:
+        self.list_calls.append((path, depth))
+        return [FakeEntryInfo(name="notes.txt", path=f"{path}/notes.txt")]
+
+    def remove(self, path: str) -> None:
+        self.remove_calls.append(path)
 
 
 class FakeSandbox:
@@ -9,6 +55,7 @@ class FakeSandbox:
         self.sandbox_id = sandbox_id
         self._outputs = outputs
         self.run_code_calls: list[str] = []
+        self.files = FakeFilesystem()
 
     def run_code(self, code: str) -> SimpleNamespace:
         self.run_code_calls.append(code)
@@ -42,6 +89,61 @@ class SandboxSessionManagerTest(unittest.TestCase):
             ["print('first')", "print('second')"],
             created_sandboxes[0].run_code_calls,
         )
+
+    def test_write_file_supports_text_and_base64(self) -> None:
+        sandbox = FakeSandbox(sandbox_id="sbx-123", outputs=[])
+        manager = SandboxSessionManager(sandbox_factory=lambda: sandbox)
+
+        text_result = manager.write_file("/tmp/hello.txt", "hello")
+        binary_result = manager.write_file(
+            "/tmp/blob.bin",
+            base64.b64encode(b"\x00\x01test").decode("ascii"),
+            "base64",
+        )
+
+        self.assertTrue(text_result["created"])
+        self.assertEqual("/tmp/hello.txt", text_result["file"]["path"])
+        self.assertEqual(
+            [
+                ("/tmp/hello.txt", "hello"),
+                ("/tmp/blob.bin", b"\x00\x01test"),
+            ],
+            sandbox.files.write_calls,
+        )
+        self.assertFalse(binary_result["created"])
+
+    def test_read_file_supports_text_and_base64(self) -> None:
+        sandbox = FakeSandbox(sandbox_id="sbx-123", outputs=[])
+        manager = SandboxSessionManager(sandbox_factory=lambda: sandbox)
+
+        text_result = manager.read_file("/tmp/hello.txt")
+        binary_result = manager.read_file("/tmp/blob.bin", "base64")
+
+        self.assertEqual("hello sandbox", text_result["content"])
+        self.assertEqual(
+            base64.b64encode(b"\x00\x01test").decode("ascii"),
+            binary_result["content"],
+        )
+        self.assertEqual(
+            [
+                ("/tmp/hello.txt", "text"),
+                ("/tmp/blob.bin", "bytes"),
+            ],
+            sandbox.files.read_calls,
+        )
+
+    def test_list_and_delete_file(self) -> None:
+        sandbox = FakeSandbox(sandbox_id="sbx-123", outputs=[])
+        manager = SandboxSessionManager(sandbox_factory=lambda: sandbox)
+
+        list_result = manager.list_files("/workspace", depth=2)
+        delete_result = manager.delete_file("/workspace/notes.txt")
+
+        self.assertEqual([("/workspace", 2)], sandbox.files.list_calls)
+        self.assertEqual("/workspace/notes.txt", list_result["entries"][0]["path"])
+        self.assertEqual("2026-03-16T12:00:00", list_result["entries"][0]["modified_time"])
+        self.assertEqual(["/workspace/notes.txt"], sandbox.files.remove_calls)
+        self.assertTrue(delete_result["deleted"])
 
 
 if __name__ == "__main__":
