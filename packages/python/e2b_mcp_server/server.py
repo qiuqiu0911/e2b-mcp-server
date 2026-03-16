@@ -1,4 +1,3 @@
-import os
 import json
 import logging
 from collections.abc import Sequence
@@ -14,7 +13,7 @@ from mcp.types import (
 )
 
 from pydantic import BaseModel, ValidationError
-from e2b_code_interpreter import Sandbox
+from e2b_mcp_server.session_manager import SandboxSessionManager
 
 
 # Load environment variables
@@ -28,7 +27,10 @@ logger = logging.getLogger("e2b-mcp-server")
 class ToolSchema(BaseModel):
     code: str
 
+
 app = Server("e2b-code-mcp-server")
+session_manager = SandboxSessionManager()
+
 
 @app.list_tools()
 async def list_tools() -> list[Tool]:
@@ -37,9 +39,10 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="run_code",
             description="Run python code in a secure sandbox by E2B. Using the Jupyter Notebook syntax.",
-            inputSchema=ToolSchema.model_json_schema()
+            inputSchema=ToolSchema.model_json_schema(),
         )
     ]
+
 
 @app.call_tool()
 async def call_tool(name: str, arguments: Any) -> Sequence[TextContent | ImageContent | EmbeddedResource]:
@@ -52,21 +55,15 @@ async def call_tool(name: str, arguments: Any) -> Sequence[TextContent | ImageCo
     except ValidationError as e:
         raise ValueError(f"Invalid code arguments: {e}") from e
 
-    sbx = Sandbox()
-    execution = sbx.run_code(arguments.code)
-    logger.info(f"Execution: {execution}")
-
-    result = {
-        "stdout": execution.logs.stdout,
-        "stderr": execution.logs.stderr,
-    }
+    result = session_manager.run_code(arguments.code)
 
     return [
         TextContent(
             type="text",
-            text=json.dumps(result, indent=2)
+            text=json.dumps(result, indent=2),
         )
     ]
+
 
 async def main():
     # Import here to avoid issues with event loops
@@ -76,5 +73,5 @@ async def main():
         await app.run(
             read_stream,
             write_stream,
-            app.create_initialization_options()
+            app.create_initialization_options(),
         )

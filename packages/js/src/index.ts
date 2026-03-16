@@ -20,6 +20,7 @@ const toolSchema = z.object({
 
 class E2BServer {
   private server: Server;
+  private sandbox: Sandbox | null = null;
 
   constructor() {
     this.server = new Server(
@@ -83,19 +84,45 @@ class E2BServer {
       }
 
       const { code } = parsed.data;
-
-      const sandbox = await Sandbox.create();
+      const { sandbox, created } = await this.getOrCreateSandbox();
       const { results, logs } = await sandbox.runCode(code);
 
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({ results, logs }, null, 2),
+            text: JSON.stringify(
+              {
+                sandboxId: sandbox.sandboxId,
+                created,
+                results,
+                logs,
+              },
+              null,
+              2
+            ),
           },
         ],
       };
     });
+  }
+
+  private async getOrCreateSandbox(): Promise<{
+    sandbox: Sandbox;
+    created: boolean;
+  }> {
+    if (this.sandbox === null) {
+      this.sandbox = await Sandbox.create();
+      return {
+        sandbox: this.sandbox,
+        created: true,
+      };
+    }
+
+    return {
+      sandbox: this.sandbox,
+      created: false,
+    };
   }
 
   async run(): Promise<void> {
